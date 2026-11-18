@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **`canvas comments` reads the comments on a canvas**: `slackcli canvas comments <canvas-id|url>` prints a canvas's comment threads, oldest first, each with its replies, and supports `--limit`, `--json` and `--fields`. Slack has no API for canvas comments, so it reads the hidden conversation that holds them, whose ID is the canvas ID with `F` swapped for `C`; this is undocumented Slack behaviour (#501)
 - **`messages draft --file` attaches files to a draft**: repeatable up to 10 files. Each file is uploaded privately and stays unshared until a human sends the draft from Slack; paths are checked before any upload, and a failed upload creates no draft. `--json` adds `file_ids` (#507)
+- **Draft-only mode for assistants and scripts**: with `~/.config/slackcli/draft-only` present or `SLACKCLI_DRAFT_ONLY` set, every Slack call other than a read, a draft or a private upload is refused with `permission_denied` before it is sent. The file cannot be switched off from the environment
 
 ### Fixed
 - **`auth login-auto` keeps the Slack session in its browser profile**: after capturing tokens, SlackCLI asked the browser to quit and then sent it SIGTERM straight away. On Chrome 158 that signal discarded the cookies written during the run, so the next `login-auto` showed Slack's sign-in page again and a `--headless` refresh failed. A browser that accepts the quit request now gets up to 5 seconds to exit on its own before any signal is sent (#569)
