@@ -9,8 +9,8 @@
  * the browser, which renews the session, and the fresh cookie is captured.
  *
  * Two triggers, both at most once per command:
- * - `ensureFreshSession()` before the first call, when the stored cookie is
- *   within `REFRESH_MARGIN_MS` of its recorded expiry;
+ * - `ensureFreshSession()` before the first call, once the stored cookie's
+ *   recorded expiry has passed;
  * - `refreshSession()` after Slack answered 401/403 anyway, since the recorded
  *   expiry is only a forecast.
  *
@@ -25,8 +25,13 @@ import { errorMessageForLog } from './tildify.ts';
 
 const logger = getLogger(['slackcli', 'session-refresh']);
 
-/** Renew when the cookie has this long or less left. A live tab renews about a minute before. */
-export const REFRESH_MARGIN_MS = 3 * 60_000;
+/**
+ * Renew once the cookie has lapsed, not before. The browser only renews a
+ * lapsed `dbd`: a headless run two minutes early returned the same cookie, so
+ * an earlier margin costs a browser launch for nothing. A call that races the
+ * expiry is caught by the renewal after a 403.
+ */
+export const REFRESH_MARGIN_MS = 0;
 
 /** A lock older than this belongs to a run that died mid-refresh. */
 const STALE_LOCK_MS = 3 * 60_000;
@@ -51,7 +56,7 @@ function dbdExpiry(config: WorkspaceConfig): number | null {
   return Number.isFinite(expiresAt) ? expiresAt : null;
 }
 
-/** True when the stored browser session is about to lapse, or already has. */
+/** True when the stored browser session has lapsed. */
 export function sessionNeedsRefresh(config: WorkspaceConfig, now: number): boolean {
   const expiresAt = dbdExpiry(config);
   return expiresAt !== null && expiresAt - now <= REFRESH_MARGIN_MS;
@@ -102,10 +107,12 @@ async function renew(current: WorkspaceConfig, deps: SessionRefreshDeps, trigger
     return current;
   }
   const renewed = (await deps.reload()) ?? current;
-  logger.info('Browser session renewed', {
-    workspace_id: renewed.workspace_id,
-    expires_at: renewed.auth_type === 'browser' ? renewed.dbd_expires_at : undefined,
-  });
+  const expiresAt = renewed.auth_type === 'browser' ? renewed.dbd_expires_at : undefined;
+  if (sameSession(renewed, current)) {
+    logger.warn('Browser returned the same session; it was not renewed', { workspace_id: renewed.workspace_id, expires_at: expiresAt });
+  } else {
+    logger.info('Browser session renewed', { workspace_id: renewed.workspace_id, expires_at: expiresAt });
+  }
   return renewed;
 }
 

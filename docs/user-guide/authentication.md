@@ -121,8 +121,8 @@ the `dbd` cookie (Device Bound Session Credentials). It lasts 25 minutes, and a
 signed-in browser renews it shortly before it lapses by signing a challenge with
 a key that never leaves the browser. SlackCLI cannot sign that challenge, so it
 lets its own browser profile do it: `login-auto` records when the captured
-cookie expires, and when a later command finds it has 3 minutes or less left,
-that command first runs the equivalent of `slackcli auth login-auto --headless`.
+cookie expires, and when a later command finds it has lapsed, that command
+first runs the equivalent of `slackcli auth login-auto --headless`.
 The browser renews the session and the new cookie is saved, with no window and
 no prompt; it takes a few seconds. If Slack refuses the session anyway (HTTP
 `401` or `403`), the command renews it once and replays the call. A lock in

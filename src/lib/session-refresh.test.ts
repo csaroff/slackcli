@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BrowserAuthConfig, WorkspaceConfig } from '../types/index';
 import {
-  REFRESH_MARGIN_MS,
   ensureFreshSession,
   refreshSession,
   sessionNeedsRefresh,
@@ -58,28 +57,29 @@ function fakeStore(initial: WorkspaceConfig, { loginMs = 0, failLogin = false } 
 }
 
 describe('pre-emptive browser session refresh', () => {
-  it('renews the session shortly before Slack expires the dbd cookie, like a live Slack tab does', async () => {
-    // Slack issues `dbd` for 25 minutes and a signed-in browser renews it
-    // about a minute before it lapses (Device Bound Session Credentials).
-    // slackcli cannot sign that renewal itself, so it lets its own headless
-    // browser do it while the old cookie still has two minutes left.
-    const expiring = browserProfile('dbd-original', NOW + minutes(2));
-    const { store, deps } = fakeStore(expiring);
+  it('renews the session once the dbd cookie has lapsed, before the first call', async () => {
+    // Slack issues `dbd` for 25 minutes and renews it through Device Bound
+    // Session Credentials, which only the browser can sign. slackcli lets its
+    // own headless browser do that, and the browser only renews a cookie that
+    // has lapsed: measured against Slack, a run two minutes early came back
+    // with the same cookie, while a run after expiry always got a new one.
+    const lapsed = browserProfile('dbd-original', NOW - minutes(1));
+    const { store, deps } = fakeStore(lapsed);
 
-    const config = await ensureFreshSession(expiring, deps);
+    const config = await ensureFreshSession(lapsed, deps);
 
     // The command goes on with the renewed cookie, so Slack never answers 403.
     expect(store.logins).toBe(1);
     expect(config).toMatchObject({ dbd_cookie: 'dbd-renewed-1' });
   });
 
-  it('leaves a session alone while it has more than the margin left', async () => {
-    // Most commands run well inside the 25 minutes; they must not pay for a
-    // browser launch.
-    const fresh = browserProfile('dbd-original', NOW + REFRESH_MARGIN_MS + minutes(1));
-    const { store, deps } = fakeStore(fresh);
+  it('does not start the browser while the cookie is still valid, even moments before it lapses', async () => {
+    // Launching early only costs a few seconds of browser for the same cookie.
+    // A call that races the expiry is covered by the renewal after a 403.
+    const almost = browserProfile('dbd-original', NOW + 30_000);
+    const { store, deps } = fakeStore(almost);
 
-    expect(await ensureFreshSession(fresh, deps)).toBe(fresh);
+    expect(await ensureFreshSession(almost, deps)).toBe(almost);
     expect(store.logins).toBe(0);
   });
 
@@ -102,7 +102,7 @@ describe('pre-emptive browser session refresh', () => {
     // fetch.py and an ad-hoc command can start together. Only one of them may
     // launch the browser; the other waits for the lock, rereads the profile,
     // finds it renewed, and goes on with that.
-    const expiring = browserProfile('dbd-original', NOW + minutes(1));
+    const expiring = browserProfile('dbd-original', NOW - minutes(1));
     const { store, deps } = fakeStore(expiring, { loginMs: 50 });
 
     const [first, second] = await Promise.all([
@@ -118,7 +118,7 @@ describe('pre-emptive browser session refresh', () => {
   it('keeps the old session, without throwing, when the browser cannot renew it', async () => {
     // A signed-out browser profile is not this command's problem to solve:
     // the call then fails with Slack's own 403 and its login-auto hint.
-    const expiring = browserProfile('dbd-original', NOW + minutes(1));
+    const expiring = browserProfile('dbd-original', NOW - minutes(1));
     const { store, deps } = fakeStore(expiring, { failLogin: true });
 
     expect(await ensureFreshSession(expiring, deps)).toEqual(expiring);
@@ -130,7 +130,7 @@ describe('pre-emptive browser session refresh', () => {
     await writeFile(lockPath, '');
     const anHourAgo = new Date(Date.now() - minutes(60));
     await utimes(lockPath, anHourAgo, anHourAgo);
-    const expiring = browserProfile('dbd-original', NOW + minutes(1));
+    const expiring = browserProfile('dbd-original', NOW - minutes(1));
     const { store, deps } = fakeStore(expiring);
 
     expect(await ensureFreshSession(expiring, deps)).toMatchObject({ dbd_cookie: 'dbd-renewed-1' });
