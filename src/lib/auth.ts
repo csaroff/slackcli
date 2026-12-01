@@ -36,6 +36,9 @@ import {
   type BrowserSessionFailure,
 } from './browser-auth.ts';
 import { isDraftOnly } from './draft-only.ts';
+import { ensureFreshSession, refreshSession, type SessionRefreshDeps } from './session-refresh.ts';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
 const logger = getLogger(['slackcli', 'auth']);
 
@@ -122,6 +125,8 @@ export interface BrowserAuthOptions {
   userAgent?: string;
   dbdCookie?: string;
   dbdDownloadScope?: DbdDownloadScope;
+  /** When `dbdCookie` lapses (ISO 8601); lets later commands renew it in time. */
+  dbdExpiresAt?: string;
 }
 
 // Authenticate with browser tokens
@@ -136,6 +141,7 @@ export async function authenticateBrowser(
     userAgent,
     dbdCookie,
     dbdDownloadScope,
+    dbdExpiresAt,
   }: BrowserAuthOptions = {},
 ): Promise<AuthResult> {
   // Refused before the tokens go anywhere (#513); the canonical origin is what
@@ -160,6 +166,7 @@ export async function authenticateBrowser(
     xoxc_token: xoxcToken,
     ...(dbdCookie !== undefined ? { dbd_cookie: dbdCookie } : {}),
     ...(dbdDownloadScope !== undefined ? { dbd_download_scope: dbdDownloadScope } : {}),
+    ...(dbdCookie !== undefined && dbdExpiresAt !== undefined ? { dbd_expires_at: dbdExpiresAt } : {}),
   };
   // Stored only when usable, so the client never replays a bad header and the
   // verifying call below already looks like the session's own browser.
@@ -348,6 +355,7 @@ async function enrolCapturedWorkspaces(
           userAgent: capture.userAgent,
           dbdCookie: workspace.dbd,
           dbdDownloadScope: workspace.dbdDownloadScope,
+          dbdExpiresAt: workspace.dbdExpiresAt,
         },
       );
       saved.push(config);
@@ -563,7 +571,32 @@ export async function getAuthenticatedClient(workspaceIdentifier?: string): Prom
   if (selection.source === 'env_token') {
     return new SlackClient((await workspaceFromEnvToken(selection.envToken)).config, options);
   }
-  return new SlackClient(await selectWorkspace(selection), options);
+  const stored = await selectWorkspace(selection);
+  if (stored.auth_type !== 'browser') return new SlackClient(stored, options);
+
+  // A browser session lapses with its 25-minute `dbd` cookie. Renew it before
+  // the first call when it is about to, and once more if Slack refuses it
+  // anyway (session-refresh.ts).
+  const deps = sessionRefreshDeps(selection.identifier);
+  const config = await ensureFreshSession(stored, deps);
+  return new SlackClient(config, { ...options, refreshSession: (refused) => refreshSession(refused, deps) });
+}
+
+const SESSION_REFRESH_LOCK = join(homedir(), '.config', 'slackcli', 'session-refresh.lock');
+// A headless renewal of a signed-in profile takes a few seconds; this bounds a
+// profile that has been signed out, where it can never succeed.
+const SESSION_REFRESH_TIMEOUT_MS = 60_000;
+
+function sessionRefreshDeps(identifier: string | undefined): SessionRefreshDeps {
+  return {
+    now: () => Date.now(),
+    reload: () => getWorkspace(identifier),
+    login: async () => {
+      await authenticateAuto({ headless: true, timeoutMs: SESSION_REFRESH_TIMEOUT_MS });
+    },
+    lockPath: SESSION_REFRESH_LOCK,
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  };
 }
 
 // `@slack/web-api` retries a dead connection for about thirty minutes by

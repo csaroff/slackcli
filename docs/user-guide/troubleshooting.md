@@ -54,7 +54,11 @@ slackcli auth whoami --workspace=acme   # one specific profile
   learned about the credentials. Check the network, proxy or VPN and try again.
   The exception is a browser login answered with HTTP `401` or `403`: Slack
   refused the browser session itself, usually because it expired (the captured
-  `dbd` cookie can expire as soon as 30 minutes after sign-in). The error keeps
+  `dbd` cookie lasts 25 minutes). Commands renew a `login-auto` session
+  themselves, before it lapses and once more after a refusal (see
+  [keeping the session alive](authentication.md)), so seeing this means that
+  renewal failed too, most often because the browser profile was signed out.
+  The error keeps
   the status and its hint names the fix: run `slackcli auth login-auto` again,
   which re-captures the session from the dedicated browser profile, often
   without a new sign-in, or import a fresh cURL command with
@@ -91,7 +95,8 @@ deleted: log in to that workspace again. Details in
 
 **Browser tokens**
 
-- They expire with your browser session. Refresh with
+- They expire with your browser session. Sessions captured by `login-auto` are
+  renewed automatically through the browser profile; otherwise refresh with
   `slackcli auth login-auto --headless`, or re-run `parse-curl` / `login-browser`
   with fresh values.
 - The workspace URL must be `https://yourteam.slack.com`.

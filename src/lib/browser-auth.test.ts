@@ -757,6 +757,40 @@ describe('captureSlackTokens', () => {
     expect([workspace.dbd ?? null, workspace.dbdDownloadScope ?? null]).toEqual([expectedDbd, expectedScope]);
   });
 
+  // CDP reports a cookie's expiry in seconds since the epoch, and -1 for a
+  // session cookie. Slack's `dbd` lasts 25 minutes; keeping when it lapses is
+  // what lets later commands renew it before Slack starts answering 403.
+  it('records when the captured dbd cookie expires', async () => {
+    const session = makeFakeSession({
+      requests: [{ url: 'https://alpha.slack.com/api/x', postData: JSON_BODY }],
+      cookies: [...SLACK_COOKIES, dbd({ domain: '.slack.com', expires: 1796155008.711 })],
+    });
+
+    const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.workspaces[0].dbdExpiresAt).toBe('2026-12-01T19:56:48.711Z');
+  });
+
+  it.each<[string, DbdCookie]>([
+    ['a session cookie', dbd({ expires: -1 })],
+    ['no expiry field', dbd({})],
+    ['a non-numeric expiry', dbd({ expires: 'soon' })],
+  ])('records no dbd expiry for %s', async (_label, cookie) => {
+    const session = makeFakeSession({
+      requests: [{ url: 'https://alpha.slack.com/api/x', postData: JSON_BODY }],
+      cookies: [...SLACK_COOKIES, cookie],
+    });
+
+    const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.workspaces[0].dbd).toBe('v1');
+    expect(result.workspaces[0]).not.toHaveProperty('dbdExpiresAt');
+  });
+
   it("returns the page's User-Agent so the session's browser is replayed", async () => {
     const session = makeFakeSession({
       requests: [{ url: 'https://alpha.slack.com/api/x', postData: JSON_BODY }],

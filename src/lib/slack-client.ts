@@ -53,6 +53,13 @@ export interface SlackClientOptions {
    * `getAuthenticatedClient()`.
    */
   draftOnly?: boolean;
+  /**
+   * Renew a browser session Slack refused with HTTP 401/403
+   * (`session-refresh.ts`). Called at most once per client; the refused call
+   * is replayed when it returns a session. `getAuthenticatedClient()` sets it
+   * for a stored browser profile.
+   */
+  refreshSession?: (refused: WorkspaceConfig) => Promise<WorkspaceConfig | null>;
 }
 
 /**
@@ -468,7 +475,9 @@ function browserOriginOf(config: BrowserAuthConfig): string {
 }
 
 export class SlackClient {
-  private readonly config: WorkspaceConfig;
+  // Replaced once when an expired browser session is renewed mid-command.
+  private config: WorkspaceConfig;
+  private refreshSession?: SlackClientOptions['refreshSession'];
   private readonly webClient?: WebClient;
   private readonly rateLimiter: RateLimiter;
   private readonly sleep: (ms: number) => Promise<void>;
@@ -488,6 +497,7 @@ export class SlackClient {
     this.sleep = options.sleep ?? defaultSleep;
     this.retryOptions = resolveRetryOptions(options.retry);
     this.draftOnly = options.draftOnly ?? false;
+    this.refreshSession = options.refreshSession;
 
     // Only use WebClient for standard auth
     if (config.auth_type === 'standard') {
@@ -535,6 +545,7 @@ export class SlackClient {
         return await this.rateLimiter.run(() => this.attempt(method, params, attempt));
       } catch (error: unknown) {
         if (!(error instanceof SlackTransportError)) throw error;
+        if (await this.renewRefusedSession(error)) continue;
         const decision = decideRetry({
           method,
           status: error.httpStatus,
@@ -557,6 +568,20 @@ export class SlackClient {
         attempt += 1;
       }
     }
+  }
+
+  // Slack refused the browser session itself (HTTP 401/403), usually because
+  // its 25-minute `dbd` cookie lapsed. Renew it once per client and say
+  // whether the call should be replayed with the renewed session. Renewing
+  // keeps the workspace URL: only cookies and tokens change.
+  private async renewRefusedSession(error: SlackTransportError): Promise<boolean> {
+    const refresh = this.refreshSession;
+    if (!refresh || this.config.auth_type !== 'browser' || !isBrowserSessionRejection(error.httpStatus)) return false;
+    this.refreshSession = undefined;
+    const renewed = await refresh(this.config);
+    if (!renewed || renewed.auth_type !== 'browser' || renewed.workspace_url !== this.config.workspace_url) return false;
+    this.config = renewed;
+    return true;
   }
 
   // One attempt of one call, run inside a rate-limiter slot.

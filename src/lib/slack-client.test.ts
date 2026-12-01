@@ -2608,3 +2608,100 @@ describe('SlackClient Later-list writes (#436)', () => {
     expect(request).not.toHaveBeenCalled();
   });
 });
+
+// Slack refuses a browser session with HTTP 401/403 once its 25-minute `dbd`
+// cookie lapses. A client built with `refreshSession` renews the session once
+// and replays the same call with the new cookie, instead of failing a command
+// that was otherwise fine.
+describe('SlackClient browser session renewal after a 403', () => {
+  const expired = {
+    workspace_id: 'T123',
+    workspace_name: 'Test Workspace',
+    auth_type: 'browser',
+    xoxd_token: 'xoxd-test',
+    xoxc_token: 'xoxc-test',
+    dbd_cookie: 'dbd-expired',
+    workspace_url: 'https://example.slack.com',
+  } as const;
+  const noPacing = () => new RateLimiter({ maxConcurrent: 1, minIntervalMs: 0 });
+
+  function slackThatOnlyAccepts(dbd: string): string[] {
+    const cookies: string[] = [];
+    globalThis.fetch = (async (_input, init) => {
+      const cookie = new Headers(init?.headers).get('Cookie') ?? '';
+      cookies.push(cookie);
+      return cookie.endsWith(`dbd=${dbd}`)
+        ? Response.json({ ok: true, user: { id: 'U1' } })
+        : new Response('', { status: 403 });
+    }) as typeof fetch;
+    return cookies;
+  }
+
+  it('renews the session once and replays the call with the new cookie', async () => {
+    const cookies = slackThatOnlyAccepts('dbd-renewed');
+    let renewals = 0;
+    const client = new SlackClient({ ...expired }, {
+      rateLimiter: noPacing(),
+      refreshSession: async (config) => {
+        renewals += 1;
+        return { ...config, dbd_cookie: 'dbd-renewed' };
+      },
+    });
+
+    expect(await client.getUserInfo('U1')).toMatchObject({ user: { id: 'U1' } });
+    expect(renewals).toBe(1);
+    expect(cookies).toEqual(['d=xoxd-test; dbd=dbd-expired', 'd=xoxd-test; dbd=dbd-renewed']);
+
+    // Later calls on the same client keep the renewed session.
+    await client.getUserInfo('U1');
+    expect(cookies.at(-1)).toBe('d=xoxd-test; dbd=dbd-renewed');
+    expect(renewals).toBe(1);
+  });
+
+  it('gives up after one renewal and keeps the login-auto hint', async () => {
+    // A signed-out browser profile renews nothing; looping would only hammer
+    // Slack with refused calls.
+    const cookies = slackThatOnlyAccepts('never');
+    let renewals = 0;
+    const client = new SlackClient({ ...expired }, {
+      rateLimiter: noPacing(),
+      refreshSession: async (config) => {
+        renewals += 1;
+        return { ...config, dbd_cookie: 'dbd-still-refused' };
+      },
+    });
+
+    const error = await client.getUserInfo('U1').catch((err) => err);
+    expect(error).toBeInstanceOf(SlackTransportError);
+    expect(error.httpStatus).toBe(403);
+    expect(error.hint).toContain('slackcli auth login-auto');
+    expect(renewals).toBe(1);
+    expect(cookies).toHaveLength(2);
+  });
+
+  it('does not replay the call when the renewal produced no new session', async () => {
+    const cookies = slackThatOnlyAccepts('never');
+    const client = new SlackClient({ ...expired }, {
+      rateLimiter: noPacing(),
+      refreshSession: async () => null,
+    });
+
+    await expect(client.getUserInfo('U1')).rejects.toThrow('status: 403');
+    expect(cookies).toHaveLength(1);
+  });
+
+  it('leaves other failures to the normal error path', async () => {
+    let renewals = 0;
+    globalThis.fetch = (async (_input, _init) => Response.json({ ok: false, error: 'channel_not_found' })) as typeof fetch;
+    const client = new SlackClient({ ...expired }, {
+      rateLimiter: noPacing(),
+      refreshSession: async (config) => {
+        renewals += 1;
+        return config;
+      },
+    });
+
+    await expect(client.getUserInfo('U1')).rejects.toThrow('channel_not_found');
+    expect(renewals).toBe(0);
+  });
+});

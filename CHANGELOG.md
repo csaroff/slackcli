@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Browser sessions renew themselves before Slack expires them**: Slack's `dbd` cookie lasts 25 minutes and a signed-in browser renews it through Device Bound Session Credentials, which only the browser can sign. `login-auto` now records when the captured cookie lapses, and a command that finds 3 minutes or less left first renews the session headlessly through SlackCLI's own browser profile. A call Slack still refuses with HTTP 401 or 403 renews the session once and is replayed. Concurrent commands share one renewal through a lock file; a renewal that fails leaves the usual `login-auto` hint
 - **`canvas comments` reads the comments on a canvas**: `slackcli canvas comments <canvas-id|url>` prints a canvas's comment threads, oldest first, each with its replies, and supports `--limit`, `--json` and `--fields`. Slack has no API for canvas comments, so it reads the hidden conversation that holds them, whose ID is the canvas ID with `F` swapped for `C`; this is undocumented Slack behaviour (#501)
 - **`messages draft --file` attaches files to a draft**: repeatable up to 10 files. Each file is uploaded privately and stays unshared until a human sends the draft from Slack; paths are checked before any upload, and a failed upload creates no draft. `--json` adds `file_ids` (#507)
 - **Drafts keep quotes and code blocks**: `>` lines become a quote and ``` fences a code block in the composer, instead of literal `>` and backticks

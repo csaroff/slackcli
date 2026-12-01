@@ -48,6 +48,8 @@ export interface CapturedWorkspace {
   xoxc: string;
   dbd?: string;
   dbdDownloadScope?: DbdDownloadScope;
+  /** When the captured `dbd` cookie lapses, as ISO 8601; absent for a session cookie. */
+  dbdExpiresAt?: string;
   teamId?: string;
   teamName?: string;
 }
@@ -57,6 +59,8 @@ interface BrowserCookie {
   domain?: string;
   path?: string;
   value?: string;
+  /** Seconds since the epoch; -1 for a session cookie. */
+  expires?: number;
   partitionKey?: { topLevelSite: string; hasCrossSiteAncestor?: boolean };
   partitionKeyOpaque?: boolean;
 }
@@ -231,15 +235,26 @@ function withWorkspaceCookie(workspace: CapturedWorkspace, cookies: BrowserCooki
   const host = new URL(workspace.workspaceUrl).hostname;
   const values = new Set<string>();
   let dbdDownloadScope: DbdDownloadScope = 'api';
+  // The same value can sit on several matching cookies; the soonest expiry is
+  // the one that ends the session.
+  let expiresSec: number | undefined;
   for (const cookie of cookies) {
     if (!isEligibleDbdCookie(cookie)) continue;
     const normalized = cookie.domain.toLowerCase();
     if (!dbdCookieMatches(normalized, cookie.path, host)) continue;
     values.add(cookie.value);
     dbdDownloadScope = promoteDbdScope(dbdDownloadScope, normalized, cookie.path);
+    if (typeof cookie.expires === 'number' && Number.isFinite(cookie.expires) && cookie.expires > 0) {
+      expiresSec = expiresSec === undefined ? cookie.expires : Math.min(expiresSec, cookie.expires);
+    }
   }
   if (values.size !== 1) return workspace;
-  return { ...workspace, dbd: [...values][0], dbdDownloadScope };
+  return {
+    ...workspace,
+    dbd: [...values][0],
+    dbdDownloadScope,
+    ...(expiresSec === undefined ? {} : { dbdExpiresAt: new Date(expiresSec * 1000).toISOString() }),
+  };
 }
 
 /**

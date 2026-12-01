@@ -45,6 +45,10 @@ export interface BrowserAuthConfig {
   xoxc_token: string;
   dbd_cookie?: string;
   dbd_download_scope?: DbdDownloadScope;
+  // When the `dbd` cookie lapses (ISO 8601). Not a secret. Slack issues it for
+  // 25 minutes; commands renew the session shortly before (session-refresh.ts).
+  // Absent when the cookie was imported without one (parse-curl).
+  dbd_expires_at?: string;
   // The User-Agent of the browser the session came from, replayed on every
   // request (src/lib/user-agent.ts). Not a secret. Absent on workspaces saved
   // before it was captured and on login-browser ones.

@@ -116,6 +116,22 @@ If the browser has a `dbd` cookie for the workspace's API requests, SlackCLI
 saves it with the other browser credentials. For downloads, SlackCLI uses it
 only on the workspace or `files.slack.com`, within the captured cookie's scope.
 
+**Keeping the session alive.** Slack binds browser sessions to the device with
+the `dbd` cookie (Device Bound Session Credentials). It lasts 25 minutes, and a
+signed-in browser renews it shortly before it lapses by signing a challenge with
+a key that never leaves the browser. SlackCLI cannot sign that challenge, so it
+lets its own browser profile do it: `login-auto` records when the captured
+cookie expires, and when a later command finds it has 3 minutes or less left,
+that command first runs the equivalent of `slackcli auth login-auto --headless`.
+The browser renews the session and the new cookie is saved, with no window and
+no prompt; it takes a few seconds. If Slack refuses the session anyway (HTTP
+`401` or `403`), the command renews it once and replays the call. A lock in
+`~/.config/slackcli/session-refresh.lock` makes concurrent commands share one
+renewal. A renewal that fails, for example because the browser profile was
+signed out, leaves the command to fail with the usual `login-auto` hint.
+Workspaces imported with `parse-curl` or `login-browser` have no recorded expiry
+and are only renewed after a refusal.
+
 Partial success is still success: if one captured workspace has a stale token,
 the others are still saved and the failure is reported.
 
