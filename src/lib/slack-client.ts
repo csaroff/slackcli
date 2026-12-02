@@ -60,6 +60,14 @@ export interface SlackClientOptions {
    * for a stored browser profile.
    */
   refreshSession?: (refused: WorkspaceConfig) => Promise<WorkspaceConfig | null>;
+  /**
+   * Hand back the session to send the next call with, renewing it first when
+   * it has lapsed (`session-refresh.ts`). Run before every browser call, the
+   * way a browser holds a request until a lapsed session is renewed, so a long
+   * command never sends Slack an expired cookie. `getAuthenticatedClient()`
+   * sets it for a stored browser profile.
+   */
+  ensureFreshSession?: (config: WorkspaceConfig) => Promise<WorkspaceConfig>;
 }
 
 /**
@@ -478,6 +486,7 @@ export class SlackClient {
   // Replaced once when an expired browser session is renewed mid-command.
   private config: WorkspaceConfig;
   private refreshSession?: SlackClientOptions['refreshSession'];
+  private readonly ensureFreshSession?: SlackClientOptions['ensureFreshSession'];
   private readonly webClient?: WebClient;
   private readonly rateLimiter: RateLimiter;
   private readonly sleep: (ms: number) => Promise<void>;
@@ -498,6 +507,7 @@ export class SlackClient {
     this.retryOptions = resolveRetryOptions(options.retry);
     this.draftOnly = options.draftOnly ?? false;
     this.refreshSession = options.refreshSession;
+    this.ensureFreshSession = options.ensureFreshSession;
 
     // Only use WebClient for standard auth
     if (config.auth_type === 'standard') {
@@ -541,6 +551,7 @@ export class SlackClient {
     let waitedMs = 0;
     let attempt = 1;
     while (true) {
+      await this.useFreshSession();
       try {
         return await this.rateLimiter.run(() => this.attempt(method, params, attempt));
       } catch (error: unknown) {
@@ -567,6 +578,17 @@ export class SlackClient {
         waitedMs += decision.waitMs;
         attempt += 1;
       }
+    }
+  }
+
+  // Swap in the session the freshness check hands back, but only for the same
+  // workspace: the browser origin was checked once, in the constructor.
+  private async useFreshSession(): Promise<void> {
+    if (!this.ensureFreshSession) return;
+    const fresh = await this.ensureFreshSession(this.config);
+    const current = this.config;
+    if (fresh !== current && fresh.auth_type === 'browser' && current.auth_type === 'browser' && fresh.workspace_url === current.workspace_url) {
+      this.config = fresh;
     }
   }
 

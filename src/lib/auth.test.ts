@@ -332,6 +332,75 @@ describe('login with rejected credentials', () => {
   });
 });
 
+// A background session renewal captures every signed-in workspace at once.
+// Verifying each with `auth.test` sent a burst of identical calls across
+// unrelated workspaces every 25 minutes, which no browser does. With
+// `onlyVerify`, the workspace the command uses is verified and every other
+// captured workspace is stored as captured; a bad one gets its own 403 and
+// renewal on its next real call.
+describe('login-auto renewing the session for one workspace', () => {
+  const originalFetch = globalThis.fetch;
+  let open: ReturnType<typeof spyOn>;
+  let capture: ReturnType<typeof spyOn>;
+  let stored: ReturnType<typeof spyOn>;
+  let verified: string[];
+
+  beforeEach(() => {
+    verified = [];
+    open = spyOn(browserAuth, 'openBrowserSession').mockResolvedValue({
+      ok: true,
+      session: {} as never,
+      stop: async () => {},
+    } as never);
+    capture = spyOn(browserAuth, 'captureSlackTokens').mockResolvedValue({
+      ok: true,
+      xoxd: 'xoxd-renewed',
+      workspaces: ['instana', 'ibm', 'ibm-cio'].map((name, i) => ({
+        workspaceUrl: `https://${name}.slack.com`,
+        xoxc: `xoxc-${name}`,
+        teamId: `T${i}`,
+        teamName: name,
+        dbd: 'dbd-renewed',
+        dbdExpiresAt: '2026-12-02T19:41:19.000Z',
+      })),
+    });
+    stored = spyOn(workspaces, 'refreshStoredSession').mockResolvedValue(true);
+    spyOn(workspaces, 'addWorkspace').mockResolvedValue('T0');
+    globalThis.fetch = (async (url: string) => {
+      verified.push(new URL(url).host);
+      return Response.json({ ok: true, team_id: 'T0', team: 'instana', user_id: 'U1', user: 'me', url: 'https://instana.slack.com/' });
+    }) as unknown as typeof fetch;
+  });
+
+  afterEach(() => {
+    open.mockRestore();
+    capture.mockRestore();
+    stored.mockRestore();
+    (workspaces.addWorkspace as unknown as { mockRestore(): void }).mockRestore();
+    globalThis.fetch = originalFetch;
+  });
+
+  it('verifies only the workspace in use and stores the others as captured', async () => {
+    const result = await authenticateAuto({ headless: true, onlyVerify: 'https://instana.slack.com' });
+
+    expect(verified).toEqual(['instana.slack.com']);
+    expect(result.saved.map((c) => (c.auth_type === 'browser' ? c.workspace_url : ''))).toEqual(['https://instana.slack.com']);
+    // The other two keep the renewed cookie without a Slack call of their own.
+    expect(stored.mock.calls.map((call: unknown[]) => (call[0] as { workspaceUrl: string }).workspaceUrl)).toEqual([
+      'https://ibm.slack.com',
+      'https://ibm-cio.slack.com',
+    ]);
+    expect(stored.mock.calls[0]![1]).toMatchObject({ xoxd: 'xoxd-renewed' });
+  });
+
+  it('verifies every workspace without onlyVerify, as before', async () => {
+    await authenticateAuto({ headless: true });
+
+    expect(verified).toEqual(['instana.slack.com', 'ibm.slack.com', 'ibm-cio.slack.com']);
+    expect(stored).not.toHaveBeenCalled();
+  });
+});
+
 // The browser profile outlives the Slack session it holds: once Slack expires
 // that session, capture still returns the dead token before Slack redirects to
 // sign-in. An interactive run must then wait for the user, not give up.

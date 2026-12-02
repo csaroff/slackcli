@@ -43,8 +43,8 @@ export interface SessionRefreshDeps {
   now: () => number;
   /** Re-read the stored profile; null when it is gone. */
   reload: () => Promise<WorkspaceConfig | null>;
-  /** Renew the session in the browser and store it. Throws when it cannot. */
-  login: () => Promise<void>;
+  /** Renew the session in the browser and store it, verifying only `workspaceUrl`. Throws when it cannot. */
+  login: (workspaceUrl: string) => Promise<void>;
   lockPath: string;
   sleep: (ms: number) => Promise<void>;
 }
@@ -99,7 +99,7 @@ function sameSession(a: WorkspaceConfig, b: WorkspaceConfig): boolean {
 async function renew(current: WorkspaceConfig, deps: SessionRefreshDeps, trigger: 'expiring' | 'refused'): Promise<WorkspaceConfig> {
   logger.info('Renewing the browser session ({trigger})', { trigger, workspace_id: current.workspace_id });
   try {
-    await deps.login();
+    await deps.login(current.auth_type === 'browser' ? current.workspace_url : '');
   } catch (err) {
     // Not this command's problem to solve: its call then fails with Slack's
     // own 401/403 and the login-auto hint.

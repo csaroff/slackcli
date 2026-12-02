@@ -12,6 +12,7 @@ import {
   AmbiguousWorkspaceError,
   putWorkspace,
   readWorkspace,
+  refreshCapturedSession,
   dropWorkspace,
   dropAllWorkspaces,
   migrateWorkspaceCredentials,
@@ -1041,5 +1042,65 @@ describe.skipIf(process.platform === 'win32')('private config modes', () => {
       }
       expect(await readFile(target, 'utf8')).toBe('old');
     });
+  });
+});
+
+// A background renewal stores the renewed session of every captured workspace
+// but verifies only the one in use. The others are refreshed in place: only
+// the session credentials change, and only on a profile that was already
+// verified for that workspace URL.
+describe('refreshCapturedSession', () => {
+  const captured = {
+    workspaceUrl: 'https://acme.slack.com',
+    xoxc: 'xoxc-renewed',
+    teamId: 'T1',
+    dbd: 'dbd-renewed',
+    dbdDownloadScope: 'files' as const,
+    dbdExpiresAt: '2026-12-02T19:41:19.000Z',
+  };
+
+  it('replaces the session credentials of the matching browser profile and keeps everything else', async () => {
+    const data: WorkspacesData = { workspaces: {} };
+    const store = new MemoryStore();
+    await putWorkspace(data, store, browser({ user_id: 'U1', dbd_cookie: 'dbd-old', user_agent: 'UA' }), 'work');
+
+    const refreshed = await refreshCapturedSession(data, store, captured, { xoxd: 'xoxd-renewed' });
+
+    expect(refreshed).toBe(true);
+    expect(await readWorkspace(data, store, 'work')).toEqual(browser({
+      user_id: 'U1',
+      profile: 'work',
+      user_agent: 'UA',
+      xoxd_token: 'xoxd-renewed',
+      xoxc_token: 'xoxc-renewed',
+      dbd_cookie: 'dbd-renewed',
+      dbd_download_scope: 'files',
+      dbd_expires_at: '2026-12-02T19:41:19.000Z',
+    }));
+  });
+
+  it.each([
+    ['no profile for that workspace', { workspaces: {} } as WorkspacesData],
+    ['only a standard-token profile', { default_workspace: 'T1', workspaces: { T1: standard({ workspace_url: 'https://acme.slack.com' } as never) } } as WorkspacesData],
+  ])('stores nothing when there is %s: a new profile needs a verified login', async (_label, data) => {
+    const store = new MemoryStore();
+    const before = JSON.stringify(data);
+
+    expect(await refreshCapturedSession(data, store, captured, { xoxd: 'xoxd-renewed' })).toBe(false);
+    expect(JSON.stringify(data)).toBe(before);
+    expect(store.secrets.size).toBe(0);
+  });
+
+  it('drops a stale dbd when the renewed capture has none', async () => {
+    const data: WorkspacesData = { workspaces: {} };
+    const store = new MemoryStore();
+    await putWorkspace(data, store, browser({ dbd_cookie: 'dbd-old', dbd_expires_at: '2026-12-02T19:00:00.000Z' }));
+
+    const { dbd: _d, dbdDownloadScope: _s, dbdExpiresAt: _e, ...withoutDbd } = captured;
+    await refreshCapturedSession(data, store, withoutDbd, { xoxd: 'xoxd-renewed' });
+
+    const config = await readWorkspace(data, store, 'T1');
+    expect(config).not.toHaveProperty('dbd_cookie');
+    expect(config).not.toHaveProperty('dbd_expires_at');
   });
 });

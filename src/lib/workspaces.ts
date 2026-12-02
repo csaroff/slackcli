@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { getLogger } from '@logtape/logtape';
 import { errorMessageForLog, tildify, tildifyText } from './tildify.ts';
-import type { WorkspacesData, WorkspaceConfig, SecretBackend } from '../types/index.ts';
+import type { WorkspacesData, WorkspaceConfig, SecretBackend, BrowserAuthConfig, DbdDownloadScope } from '../types/index.ts';
 import {
   FileSecretStore,
   MacOSKeychainSecretStore,
@@ -355,6 +355,62 @@ export async function putWorkspace(
     refreshed: Boolean(previous),
   });
   return key;
+}
+
+/** The session one workspace had in a browser capture (`browser-auth.ts`). */
+export interface CapturedSession {
+  workspaceUrl: string;
+  xoxc: string;
+  dbd?: string;
+  dbdDownloadScope?: DbdDownloadScope;
+  dbdExpiresAt?: string;
+}
+
+// Replace the session credentials of every stored browser profile for this
+// workspace URL with a freshly captured session, without an `auth.test`.
+// Used by a background renewal, which verifies only the workspace in use:
+// the rest were verified when first stored, the browser just renewed their
+// session, and a bad one fails its next call with a 403 and renews itself.
+// A workspace with no browser profile yet is not created here; that still
+// needs a verified login. Returns whether anything was stored.
+export async function refreshCapturedSession(
+  data: WorkspacesData,
+  store: SecretStore,
+  captured: CapturedSession,
+  session: { xoxd: string },
+): Promise<boolean> {
+  let refreshed = false;
+  for (const [key, record] of Object.entries(data.workspaces)) {
+    if (record.auth_type !== 'browser' || record.workspace_url !== captured.workspaceUrl) continue;
+    const current = await loadCredentials(store, key, metadataOf(record));
+    if (current.auth_type !== 'browser') continue;
+    const {
+      dbd_cookie: _dbd,
+      dbd_download_scope: _scope,
+      dbd_expires_at: _expires,
+      ...rest
+    } = current;
+    const renewed: BrowserAuthConfig = {
+      ...rest,
+      xoxd_token: session.xoxd,
+      xoxc_token: captured.xoxc,
+      ...(captured.dbd === undefined ? {} : { dbd_cookie: captured.dbd }),
+      ...(captured.dbd === undefined || captured.dbdDownloadScope === undefined ? {} : { dbd_download_scope: captured.dbdDownloadScope }),
+      ...(captured.dbd === undefined || captured.dbdExpiresAt === undefined ? {} : { dbd_expires_at: captured.dbdExpiresAt }),
+    };
+    await putWorkspace(data, store, renewed, key);
+    refreshed = true;
+  }
+  if (refreshed) logger.info('Stored a renewed browser session without verifying it', { workspace_url: captured.workspaceUrl });
+  return refreshed;
+}
+
+/** `refreshCapturedSession()` against the config file. */
+export async function refreshStoredSession(captured: CapturedSession, session: { xoxd: string }): Promise<boolean> {
+  const data = await loadWorkspaces();
+  const refreshed = await refreshCapturedSession(data, secretStoreFor(data), captured, session);
+  if (refreshed) await saveWorkspaces(data);
+  return refreshed;
 }
 
 // Resolve a selector and rebuild its full config from the store. Returns null

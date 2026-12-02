@@ -40,14 +40,15 @@ afterEach(async () => {
  * then stores a new `dbd` cookie with a fresh 25-minute expiry.
  */
 function fakeStore(initial: WorkspaceConfig, { loginMs = 0, failLogin = false } = {}) {
-  const store = { config: initial, logins: 0 };
+  const store = { config: initial, logins: 0, loginUrls: [] as string[] };
   const deps: SessionRefreshDeps = {
     now: () => NOW,
     lockPath: join(dir, 'session-refresh.lock'),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 5))),
     reload: async () => store.config,
-    login: async () => {
+    login: async (workspaceUrl) => {
       store.logins += 1;
+      store.loginUrls.push(workspaceUrl);
       await new Promise((resolve) => setTimeout(resolve, loginMs));
       if (failLogin) throw new Error('browser_exited');
       store.config = browserProfile(`dbd-renewed-${store.logins}`, NOW + minutes(25));
@@ -70,6 +71,8 @@ describe('pre-emptive browser session refresh', () => {
 
     // The command goes on with the renewed cookie, so Slack never answers 403.
     expect(store.logins).toBe(1);
+    // Only the workspace in use is verified after the renewal.
+    expect(store.loginUrls).toEqual(['https://instana.slack.com']);
     expect(config).toMatchObject({ dbd_cookie: 'dbd-renewed-1' });
   });
 

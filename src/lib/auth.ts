@@ -8,6 +8,7 @@ import {
   getAllWorkspaceEntries,
   getWorkspace,
   getWorkspaceEntry,
+  refreshStoredSession,
   type ResolvedWorkspace,
 } from './workspaces.ts';
 import type {
@@ -210,6 +211,13 @@ export interface AutoLoginOptions {
   timeoutMs?: number;
   onProgress?: (line: string) => void;
   secretBackend?: SecretBackend;
+  /**
+   * A background session renewal for one workspace: verify only the captured
+   * workspace at this URL with `auth.test`, and store every other captured
+   * workspace's renewed session as captured (`refreshStoredSession()`), so a
+   * renewal sends one identity check rather than one per signed-in workspace.
+   */
+  onlyVerify?: string;
 }
 
 /** Thrown when the browser capture never produced tokens. Carries the reason
@@ -280,7 +288,7 @@ export async function authenticateAuto(
         throw autoLoginFailed(capture.reason, capture.message);
       }
 
-      enrolment = await enrolCapturedWorkspaces(capture, secretBackend);
+      enrolment = await enrolCapturedWorkspaces(capture, secretBackend, options.onlyVerify);
       if (headless || !sessionRefused(enrolment)) break;
 
       for (const workspace of capture.workspaces) rejectedTokens.add(workspace.xoxc);
@@ -323,13 +331,20 @@ function sessionRefused(enrolment: Enrolment): boolean {
 /** Verify and persist each captured workspace through `authenticateBrowser`. */
 async function enrolCapturedWorkspaces(
   capture: { xoxd: string; workspaces: CapturedWorkspace[]; userAgent?: string },
-  secretBackend: SecretBackend
+  secretBackend: SecretBackend,
+  onlyVerify?: string,
 ): Promise<Enrolment> {
   const saved: WorkspaceConfig[] = [];
   const failed: AutoLoginResult['failed'] = [];
   let refused = 0;
 
   for (const workspace of capture.workspaces) {
+    if (onlyVerify !== undefined && isSlackWorkspaceUrl(workspace.workspaceUrl) && workspace.workspaceUrl !== onlyVerify) {
+      await refreshStoredSession(workspace, { xoxd: capture.xoxd }).catch((err) => {
+        logger.warn('Could not store a renewed session: {error}', { team_id: workspace.teamId, error: errorMessageForLog(err) });
+      });
+      continue;
+    }
     // Last gate before the session cookie is sent anywhere. The extractors
     // already filter, but this is the line that decides where a live
     // credential travels, so it does not delegate that check.
@@ -575,11 +590,14 @@ export async function getAuthenticatedClient(workspaceIdentifier?: string): Prom
   if (stored.auth_type !== 'browser') return new SlackClient(stored, options);
 
   // A browser session lapses with its 25-minute `dbd` cookie. Renew it before
-  // the first call when it is about to, and once more if Slack refuses it
-  // anyway (session-refresh.ts).
+  // any call that would go out after it lapsed, and once more if Slack refuses
+  // it anyway (session-refresh.ts).
   const deps = sessionRefreshDeps(selection.identifier);
-  const config = await ensureFreshSession(stored, deps);
-  return new SlackClient(config, { ...options, refreshSession: (refused) => refreshSession(refused, deps) });
+  return new SlackClient(stored, {
+    ...options,
+    ensureFreshSession: (config) => ensureFreshSession(config, deps),
+    refreshSession: (refused) => refreshSession(refused, deps),
+  });
 }
 
 const SESSION_REFRESH_LOCK = join(homedir(), '.config', 'slackcli', 'session-refresh.lock');
@@ -591,8 +609,8 @@ function sessionRefreshDeps(identifier: string | undefined): SessionRefreshDeps 
   return {
     now: () => Date.now(),
     reload: () => getWorkspace(identifier),
-    login: async () => {
-      await authenticateAuto({ headless: true, timeoutMs: SESSION_REFRESH_TIMEOUT_MS });
+    login: async (workspaceUrl) => {
+      await authenticateAuto({ headless: true, timeoutMs: SESSION_REFRESH_TIMEOUT_MS, onlyVerify: workspaceUrl });
     },
     lockPath: SESSION_REFRESH_LOCK,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),

@@ -2705,3 +2705,61 @@ describe('SlackClient browser session renewal after a 403', () => {
     expect(renewals).toBe(0);
   });
 });
+
+// A real browser never sends Slack an expired session: when the `dbd` cookie
+// lapses it holds the request until the browser has renewed it. A client built
+// with `ensureFreshSession` does the same before every call, so a long command
+// that crosses the 25-minute mark renews in between calls instead of sending
+// one with a dead cookie and getting a 403.
+describe('SlackClient checks the browser session before every call', () => {
+  const session = {
+    workspace_id: 'T123',
+    workspace_name: 'Test Workspace',
+    auth_type: 'browser',
+    xoxd_token: 'xoxd-test',
+    xoxc_token: 'xoxc-test',
+    dbd_cookie: 'dbd-1',
+    workspace_url: 'https://example.slack.com',
+  } as const;
+  const noPacing = () => new RateLimiter({ maxConcurrent: 1, minIntervalMs: 0 });
+
+  it('sends each call with the session the check hands back, so no call goes out expired', async () => {
+    const cookies: string[] = [];
+    globalThis.fetch = (async (_input, init) => {
+      cookies.push(new Headers(init?.headers).get('Cookie') ?? '');
+      return Response.json({ ok: true, user: { id: 'U1' } });
+    }) as typeof fetch;
+    // The first call finds the session valid; by the second it has lapsed and
+    // the check renews it before anything is sent.
+    const checks: string[] = [];
+    const client = new SlackClient({ ...session }, {
+      rateLimiter: noPacing(),
+      ensureFreshSession: async (config) => {
+        checks.push(config.auth_type === 'browser' ? config.dbd_cookie ?? '' : '');
+        return checks.length === 1 ? config : { ...config, dbd_cookie: 'dbd-2' };
+      },
+    });
+
+    await client.getUserInfo('U1');
+    await client.getUserInfo('U1');
+
+    expect(checks).toEqual(['dbd-1', 'dbd-1']);
+    expect(cookies).toEqual(['d=xoxd-test; dbd=dbd-1', 'd=xoxd-test; dbd=dbd-2']);
+  });
+
+  it('ignores a check that hands back a session for another workspace', async () => {
+    const urls: string[] = [];
+    globalThis.fetch = (async (input, _init) => {
+      urls.push(String(input));
+      return Response.json({ ok: true, user: { id: 'U1' } });
+    }) as typeof fetch;
+    const client = new SlackClient({ ...session }, {
+      rateLimiter: noPacing(),
+      ensureFreshSession: async (config) => ({ ...config, workspace_url: 'https://elsewhere.slack.com' }),
+    });
+
+    await client.getUserInfo('U1');
+
+    expect(urls).toEqual(['https://example.slack.com/api/users.info']);
+  });
+});
