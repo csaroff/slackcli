@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { exists, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { FAKE_SLACK_ORIGIN, FAKE_SLACK_PRELOAD, FAKE_SLACK_SERVER_ENV } from '../test-support/fake-slack.ts';
 import { resetSync, type LogRecord } from '@logtape/logtape';
 import {
@@ -22,7 +22,10 @@ import {
   TOKEN_ENV_VARS,
   WORKSPACE_ENV_VAR,
   workspaceFromEnvToken,
+  renewInBrowser,
+  signedOutPath,
 } from './auth';
+import { SignedOutError } from './session-refresh';
 import { AmbiguousWorkspaceError, resolveWorkspace, type ResolvedWorkspace } from './workspaces';
 import { MissingCredentialError } from './secret-store';
 import { CliError, InvalidInputError } from './cli-errors';
@@ -329,6 +332,73 @@ describe('login with rejected credentials', () => {
 
     const error = await loginStandard(new Error('Slack API error: An API error occurred: ratelimited'));
     expect(error.message).toBe('Authentication failed: Slack API error: An API error occurred: ratelimited');
+  });
+});
+
+// The renewal hook decides whether a failure means "Slack signed the profile
+// out", which stops every later renewal, or a one-off problem worth retrying.
+describe('renewing a session in the browser profile', () => {
+  const savedHome = process.env.HOME;
+  let home: string;
+  let open: ReturnType<typeof spyOn>;
+  let capture: ReturnType<typeof spyOn>;
+
+  beforeEach(async () => {
+    home = await mkdtemp(join(tmpdir(), 'slackcli-renew-'));
+    process.env.HOME = home;
+    open = spyOn(browserAuth, 'openBrowserSession').mockResolvedValue({
+      ok: true,
+      session: {} as never,
+      stop: async () => {},
+    } as never);
+  });
+
+  afterEach(async () => {
+    process.env.HOME = savedHome;
+    open.mockRestore();
+    capture?.mockRestore();
+    await rm(home, { recursive: true, force: true });
+  });
+
+  it.each(['capture_timeout', 'no_cookie'] as const)('reports a profile with no Slack session (%s) as signed out', async (reason) => {
+    // Seen for real on Dec 2: the profile kept only Slack's `lc` cookie, and a
+    // headless capture waited out its timeout without finding a session.
+    capture = spyOn(browserAuth, 'captureSlackTokens').mockResolvedValue({ ok: false, reason, message: 'no session' });
+
+    const error = await renewInBrowser('https://instana.slack.com').catch((err) => err);
+
+    expect(error).toBeInstanceOf(SignedOutError);
+  });
+
+  it('keeps any other failure retryable', async () => {
+    capture = spyOn(browserAuth, 'captureSlackTokens').mockResolvedValue({ ok: false, reason: 'browser_closed', message: 'closed' });
+
+    const error = await renewInBrowser('https://instana.slack.com').catch((err) => err);
+
+    expect(error).not.toBeInstanceOf(SignedOutError);
+  });
+
+  it('clears the signed-out record after a login that saved a workspace', async () => {
+    const record = signedOutPath();
+    await mkdir(dirname(record), { recursive: true });
+    await writeFile(record, 'https://instana.slack.com\n');
+    capture = spyOn(browserAuth, 'captureSlackTokens').mockResolvedValue({
+      ok: true,
+      xoxd: 'xoxd-new',
+      workspaces: [{ workspaceUrl: 'https://instana.slack.com', xoxc: 'xoxc-new', teamId: 'T0' }],
+    });
+    const save = spyOn(workspaces, 'addWorkspace').mockResolvedValue('T0');
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => Response.json({ ok: true, team_id: 'T0', team: 'Instana', user_id: 'U1', user: 'me', url: 'https://instana.slack.com/' })) as unknown as typeof fetch;
+
+    try {
+      await authenticateAuto({ headless: true });
+    } finally {
+      save.mockRestore();
+      globalThis.fetch = originalFetch;
+    }
+
+    expect(await exists(record)).toBe(false);
   });
 });
 

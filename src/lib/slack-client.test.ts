@@ -2763,3 +2763,35 @@ describe('SlackClient checks the browser session before every call', () => {
     expect(urls).toEqual(['https://example.slack.com/api/users.info']);
   });
 });
+
+// When the profile is signed out, the freshness check throws before anything
+// is sent. The command must fail with that error, without a request to Slack
+// and without a second renewal through the 403 path.
+describe('SlackClient with a signed-out browser profile', () => {
+  it('fails before sending the call', async () => {
+    let requests = 0;
+    globalThis.fetch = (async (_input, _init) => {
+      requests += 1;
+      return new Response('', { status: 403 });
+    }) as typeof fetch;
+    let renewals = 0;
+    const signedOut = new Error('signed out');
+    const client = new SlackClient({
+      workspace_id: 'T123',
+      workspace_name: 'Test Workspace',
+      auth_type: 'browser',
+      xoxd_token: 'xoxd-test',
+      xoxc_token: 'xoxc-test',
+      dbd_cookie: 'dbd-expired',
+      workspace_url: 'https://example.slack.com',
+    }, {
+      rateLimiter: new RateLimiter({ maxConcurrent: 1, minIntervalMs: 0 }),
+      ensureFreshSession: async () => { throw signedOut; },
+      refreshSession: async () => { renewals += 1; return null; },
+    });
+
+    await expect(client.getUserInfo('U1')).rejects.toBe(signedOut);
+    expect(requests).toBe(0);
+    expect(renewals).toBe(0);
+  });
+});

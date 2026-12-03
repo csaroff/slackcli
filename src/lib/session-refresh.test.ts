@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BrowserAuthConfig, WorkspaceConfig } from '../types/index';
 import {
+  SignedOutError,
+  clearSignedOut,
   ensureFreshSession,
   refreshSession,
   sessionNeedsRefresh,
@@ -39,11 +41,12 @@ afterEach(async () => {
  * the browser renewing Slack's device-bound session: it takes a moment and
  * then stores a new `dbd` cookie with a fresh 25-minute expiry.
  */
-function fakeStore(initial: WorkspaceConfig, { loginMs = 0, failLogin = false } = {}) {
+function fakeStore(initial: WorkspaceConfig, { loginMs = 0, failLogin = false, signedOut = false } = {}) {
   const store = { config: initial, logins: 0, loginUrls: [] as string[] };
   const deps: SessionRefreshDeps = {
     now: () => NOW,
     lockPath: join(dir, 'session-refresh.lock'),
+    signedOutPath: join(dir, 'session-signed-out'),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 5))),
     reload: async () => store.config,
     login: async (workspaceUrl) => {
@@ -51,6 +54,7 @@ function fakeStore(initial: WorkspaceConfig, { loginMs = 0, failLogin = false } 
       store.loginUrls.push(workspaceUrl);
       await new Promise((resolve) => setTimeout(resolve, loginMs));
       if (failLogin) throw new Error('browser_exited');
+      if (signedOut) throw new SignedOutError(workspaceUrl);
       store.config = browserProfile(`dbd-renewed-${store.logins}`, NOW + minutes(25));
     },
   };
@@ -157,5 +161,63 @@ describe('refreshSession after Slack refused the session', () => {
 
     expect(await refreshSession(refused, deps)).toMatchObject({ dbd_cookie: 'dbd-from-elsewhere' });
     expect(store.logins).toBe(0);
+  });
+});
+
+// Slack can sign out slackcli's own browser profile (it did on Dec 2, during
+// an org-wide security response). A headless renewal then waits out its
+// timeout and gets nothing, and before this fix every command paid that wait
+// twice and launched the browser again, sending Slack a stream of refused
+// calls. Only a human sign-in helps, so the first failure is remembered and
+// every later command stops at once with the command to run.
+describe('a browser profile Slack has signed out', () => {
+  it('stops after one renewal attempt and says how to sign in', async () => {
+    const lapsed = browserProfile('dbd-original', NOW - minutes(5));
+    const { store, deps } = fakeStore(lapsed, { signedOut: true });
+
+    // The first command tries once, then fails before sending a doomed call.
+    const first = await ensureFreshSession(lapsed, deps).catch((err) => err);
+    expect(first).toBeInstanceOf(SignedOutError);
+    expect(first.hint).toContain('slackcli auth login-auto --workspace-url https://instana.slack.com');
+    expect(store.logins).toBe(1);
+
+    // Every later command, and the 403 fallback, fail at once: no browser
+    // launch and no request to Slack until someone signs in again.
+    await expect(ensureFreshSession(lapsed, deps)).rejects.toBeInstanceOf(SignedOutError);
+    await expect(refreshSession(lapsed, deps)).rejects.toBeInstanceOf(SignedOutError);
+    expect(store.logins).toBe(1);
+  });
+
+  it('renews again once a sign-in clears the record', async () => {
+    const lapsed = browserProfile('dbd-original', NOW - minutes(5));
+    const signedOut = fakeStore(lapsed, { signedOut: true });
+    await ensureFreshSession(lapsed, signedOut.deps).catch(() => {});
+
+    // A successful login-auto clears it; the next lapse renews as usual.
+    await clearSignedOut(signedOut.deps.signedOutPath);
+    const { store, deps } = fakeStore(lapsed);
+    expect(await ensureFreshSession(lapsed, deps)).toMatchObject({ dbd_cookie: 'dbd-renewed-1' });
+    expect(store.logins).toBe(1);
+  });
+
+  it('still uses a session that has not lapsed', async () => {
+    // The record only stops renewals; a valid cookie keeps working.
+    const lapsed = browserProfile('dbd-original', NOW - minutes(5));
+    const { deps } = fakeStore(lapsed, { signedOut: true });
+    await ensureFreshSession(lapsed, deps).catch(() => {});
+
+    const fresh = browserProfile('dbd-fresh', NOW + minutes(10));
+    expect(await ensureFreshSession(fresh, deps)).toBe(fresh);
+  });
+
+  it('does not treat a one-off renewal failure as signed out', async () => {
+    const lapsed = browserProfile('dbd-original', NOW - minutes(5));
+    const { store, deps } = fakeStore(lapsed, { failLogin: true });
+
+    await ensureFreshSession(lapsed, deps);
+    await ensureFreshSession(lapsed, deps);
+
+    // A crashed browser may work next time, so each command may try again.
+    expect(store.logins).toBe(2);
   });
 });

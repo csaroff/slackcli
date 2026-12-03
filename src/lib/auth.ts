@@ -37,7 +37,7 @@ import {
   type BrowserSessionFailure,
 } from './browser-auth.ts';
 import { isDraftOnly } from './draft-only.ts';
-import { ensureFreshSession, refreshSession, type SessionRefreshDeps } from './session-refresh.ts';
+import { SignedOutError, clearSignedOut, ensureFreshSession, refreshSession, type SessionRefreshDeps } from './session-refresh.ts';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -304,6 +304,8 @@ export async function authenticateAuto(
   }
 
   const { saved, failed } = enrolment;
+  // A working sign-in means the profile is no longer signed out.
+  if (saved.length > 0) await clearSignedOut(signedOutPath()).catch(() => {});
   logger.info('login-auto finished: {saved} saved, {failed} failed', {
     saved: saved.length,
     failed: failed.length,
@@ -601,6 +603,29 @@ export async function getAuthenticatedClient(workspaceIdentifier?: string): Prom
 }
 
 const SESSION_REFRESH_LOCK = join(homedir(), '.config', 'slackcli', 'session-refresh.lock');
+
+/** Present while Slack has signed out the browser profile (session-refresh.ts). Follows HOME. */
+export function signedOutPath(): string {
+  return join(process.env.HOME || homedir(), '.config', 'slackcli', 'session-signed-out');
+}
+
+/**
+ * Renew the session headlessly through SlackCLI's browser profile. A capture
+ * that finds no Slack session (it waits out its timeout, or the profile has no
+ * `d` cookie) means Slack signed the profile out; that is a SignedOutError, so
+ * renewals stop until someone signs in again. Any other failure stays
+ * retryable.
+ */
+export async function renewInBrowser(workspaceUrl: string): Promise<void> {
+  try {
+    await authenticateAuto({ headless: true, timeoutMs: SESSION_REFRESH_TIMEOUT_MS, onlyVerify: workspaceUrl });
+  } catch (err) {
+    if (err instanceof AutoLoginError && (err.reason === 'capture_timeout' || err.reason === 'no_cookie')) {
+      throw new SignedOutError(workspaceUrl);
+    }
+    throw err;
+  }
+}
 // A headless renewal of a signed-in profile takes a few seconds; this bounds a
 // profile that has been signed out, where it can never succeed.
 const SESSION_REFRESH_TIMEOUT_MS = 60_000;
@@ -609,10 +634,9 @@ function sessionRefreshDeps(identifier: string | undefined): SessionRefreshDeps 
   return {
     now: () => Date.now(),
     reload: () => getWorkspace(identifier),
-    login: async (workspaceUrl) => {
-      await authenticateAuto({ headless: true, timeoutMs: SESSION_REFRESH_TIMEOUT_MS, onlyVerify: workspaceUrl });
-    },
+    login: renewInBrowser,
     lockPath: SESSION_REFRESH_LOCK,
+    signedOutPath: signedOutPath(),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   };
 }

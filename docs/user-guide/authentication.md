@@ -130,8 +130,12 @@ the other signed-in workspaces get their renewed session stored as captured.
 If Slack refuses the session anyway (HTTP `401` or `403`), the command renews
 it once and replays the call. A lock in
 `~/.config/slackcli/session-refresh.lock` makes concurrent commands share one
-renewal. A renewal that fails, for example because the browser profile was
-signed out, leaves the command to fail with the usual `login-auto` hint.
+renewal. If Slack has signed out the browser profile itself, a headless
+renewal finds no session; SlackCLI then records that in
+`~/.config/slackcli/session-signed-out`, and every command whose session has
+lapsed fails at once with `auth_failed` and the command to run, instead of
+launching the browser again. The next successful `slackcli auth login-auto`
+clears it. Any other renewal failure is retried by the next command.
 Workspaces imported with `parse-curl` or `login-browser` have no recorded expiry
 and are only renewed after a refusal.
 
